@@ -11,6 +11,7 @@ const baseline = 'e641912b6648757e39893659766b1de83dff8765';
 const changedAssets = ['index.html', 'app.js', 'receipt.js', 'sw.js'];
 const old = Object.fromEntries(changedAssets.map(name => [name, execFileSync('git', ['show', `${baseline}:${name}`], { cwd: root, maxBuffer: 2 * 1024 * 1024 })]));
 const sample = 'テスト商店\n2026年11月09日\n緑茶 (明細ID 00\n0100)\n2200083271771 1 ¥1,000\n(明細ID 000100) 値引\n¥100\n緑茶 (明細ID 00\n0200)\n単価 ¥500\n2200083271771 ¥1,000\n(明細ID 000200)\n\n値引\n\n¥200\n小計 3点 ¥1700\n合計 ¥1700\n楽天ペイ ¥1700';
+const accountingSample = 'ヤオコー東大和店\n緑茶 ¥300\n商品値引 -¥100\n歯ブラシ ¥200\n割引小計 -¥100\n小計 2点 ¥400\n消費税 ¥40\n合計 ¥440\n合計 600P\nポイント値引 100P';
 
 test('published PWA upgrade preserves saved data, refreshes OCR assets and works offline', { timeout: 180000 }, async () => {
   let phase = 'old';
@@ -77,6 +78,10 @@ test('published PWA upgrade preserves saved data, refreshes OCR assets and works
     await context.setOffline(true);await page.reload();
     await page.waitForFunction(() => typeof state !== 'undefined' && !!state && typeof VERSION !== 'undefined' && VERSION === 'v3.71.20' && !!window.receiptFeature);
     await verifyData();assert.equal(await page.locator('.version').textContent(), 'v3.71.20');
+    const accounting = await page.evaluate(text => receiptFeature.parseReceiptText(text, '2026-12-12'), accountingSample);
+    assert.equal(accounting.amount, 440);
+    assert.equal(accounting.subtotal, 400);
+    assert.deepEqual(accounting.splitRows.map(row => [row.discount, row.gross]), [[100, 220], [0, 220]]);
     assert.deepEqual(errors, []);
     const out = path.join(root, '.test-artifacts');fs.mkdirSync(out, { recursive: true });
     fs.writeFileSync(path.join(out, 'release-pwa-update.json'), JSON.stringify({ from: 'v3.71.19', to: 'v3.71.20', schema: 12, dataPreserved: true, dictionaryPreserved: true, unrelatedCachePreserved: true, ocrAssetsMatch: true, offline: true }, null, 2));

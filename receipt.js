@@ -526,10 +526,19 @@ function invalidReceiptQuantityLine(line){
 function isChangeCueText(text){
   return /(?:お\s*(?:釣|つ|的)\s*り?|釣銭)/i.test(normalize(text));
 }
+function receiptPointUnits(line){
+  // A printed P/ポイント unit describes points, even beside a discount label.
+  return /[0-9０-９]\s*(?:[PＰpｐ]|ポイント)\s*[）)]?\s*$/.test(line);
+}
+function receiptPointLine(line){
+  return /ポイント|(?:合\s*計|通\s*常|今\s*回|累\s*計|獲\s*得|利\s*用|残)\s*[PＰpｐ](?=\s|[:：¥￥0-9０-９]|$)/.test(line)||
+    (/(?:会\s*計|合\s*計|小\s*計|値引|割引|クーポン|支払|決済)/.test(line)&&receiptPointUnits(line));
+}
 function receiptCashSummary(text){
   var tender=0,change=0;
   normalize(text).split("\n").forEach(function(raw){
-    var line=ocrMoneyClean(String(raw||"").trim()),n=numberFromLine(line);if(!n)return;
+    var line=ocrMoneyClean(String(raw||"").trim());if(receiptPointLine(line))return;
+    var n=numberFromLine(line);if(!n)return;
     if(/(?:現金|cash|お?預り|預り|預かり)/i.test(line))tender=tender||n;
     if(isChangeCueText(line))change=change||n;
   });
@@ -552,6 +561,7 @@ function taxAmountFromLine(line){
   return 0;
 }
 function moneyLineExcluded(line){
+  if(receiptPointLine(line)||receiptDiscountSummaryLine(line))return true;
   return /(ポイント|通常P|合計P|今回P|前回累計|累計P|当月お買上累計額|お買上累計額|お買上|取引金額|残高|お?預り|お\s*(?:釣|つ|的)\s*り?|釣銭|消費税|内消費[税千笑]|内税|外税|税率|登録番号|取引ID|POS\s*取引番号|注文番号|決済番号|受付番号|カードNo|TEL|電話|〒|レジ|バーコード|QR\s*コード|対象金額)/i.test(String(line||""));
 }
 function receiptPrintedIdValue(value,allowAlpha,allowBounded){
@@ -1036,6 +1046,7 @@ function receiptBrokenTotalLabel(line){
 }
 function receiptNonMerchandiseLabel(line){
   var s=normalize(String(line||""));
+  if(receiptPointLine(s)||receiptDiscountSummaryLine(s))return true;
   if(receiptPrintedLineInfo(s)||receiptMarkdownPriceLine(s)||/^値下(?:げ)?額(?=\s|[:：¥]|$)/.test(ocrMoneyClean(s)))return true;
   if(receiptBrokenTotalLabel(s))return true;
   if(/^(?:ト|卜)\s*計\s*[0-9]{1,3}\s*(?:点|品)\s*(?:¥|￥|\\)?\s*[0-9]{1,7}\s*$/i.test(ocrMoneyClean(s)))return true;
@@ -1601,6 +1612,7 @@ function receiptItemCountFromText(text){
     candidates.push({count:n,score:Number(score||0),line:String(line||"")});
   }
   lines.forEach(function(line){
+    if(receiptPointLine(line)||receiptDiscountSummaryLine(line))return;
     var direct=line.match(/(?:買\s*上\s*点\s*数|購入\s*点\s*数|商品\s*点\s*数)[^0-9\n]{0,8}([0-9]{1,3})\s*点/i);
     if(direct)add(direct[1],145,line);
     var bought=line.match(/(?:^|[^0-9])([0-9]{1,3})\s*点\s*買(?:い)?(?:\s|$)/i);
@@ -2110,6 +2122,8 @@ function analyzeAmount(text,extraText){
   }
   var paymentLabelRecent=0;
   lines.forEach(function(line,index){
+    if(receiptPointLine(line)){paymentLabelRecent=0;return}
+    if(receiptDiscountSummaryLine(line))return;
     var n=labeledMoney(line),paymentLine=/(?:楽天\s*(?:ペイ|ペー|ベイ|Pay)|[<＜]\s*楽天\s*ペイ|paypay|d払い|バー\s*コード\s*決済)/i.test(line);
     if(paymentLine)paymentLabelRecent=2;
     else if(paymentLabelRecent>0)paymentLabelRecent--;
@@ -2118,10 +2132,9 @@ function analyzeAmount(text,extraText){
       if(n)add(n,"barcodePayment",105,line);
       return;
     }
-    if(/ポイント|通常P|合計P|今回P|前回累計|累計P|当月お買上累計額|お買上累計額|残高|登録番号|取引ID|受付番号|カード\s*No|カード番号|TEL|電話|〒|レジ|店番号|バーコード/i.test(line))return;
+    if(/前回累計|当月お買上累計額|お買上累計額|残高|登録番号|取引ID|受付番号|カード\s*No|カード番号|TEL|電話|〒|レジ|店番号|バーコード/i.test(line))return;
     if(!n)return;
     if(/(?:値引|割引)\s*前\s*(?:合\s*計|小\s*計)/i.test(line)){preDiscountTotal=preDiscountTotal||n;return}
-    if(receiptDiscountSummaryLine(line))return;
     if(/小\s*計/i.test(line)){
       subtotal=subtotal||n;
       if(/税\s*抜/i.test(line))subtotalTaxMode="excluded";
@@ -2170,12 +2183,13 @@ function analyzeAmount(text,extraText){
   // reconciles with the printed subtotal and a printed payment/total amount.
   var adjacentTaxCandidates=[];
   lines.forEach(function(line,idx){
+    if(receiptPointLine(line)||receiptDiscountSummaryLine(line))return;
     if(taxBucketDetails.mixed&&taxBucketDetails.taxLineIndexes[idx])return;
     if(!/(?:消費税\s*額|税\s*額(?:\s*合\s*計)?)/.test(line))return;
     for(var offset=0;offset<=2&&idx+offset<lines.length;offset++){
       var taxLine=lines[idx+offset];
       if(taxBucketDetails.mixed&&taxBucketDetails.taxLineIndexes[idx+offset])continue;
-      if(offset>0&&/(?:合\s*計|楽天|お支払|ポイント|小\s*計|税抜金額対象|税抜対象額)/i.test(taxLine))break;
+      if(offset>0&&(receiptPointUnits(taxLine)||receiptPointLine(taxLine)||receiptDiscountSummaryLine(taxLine)||/(?:合\s*計|楽天|お支払|小\s*計|税抜金額対象|税抜対象額)/i.test(taxLine)))break;
       var candidateLine=offset===0?taxLine:taxLine;
       if(offset>0&&!/^\s*[（(]?\s*(?:(?:8|10)\s*[%％YＹ]?\s*[,，]?\s*(?:[0-9]{1,3}\s*(?:点|品)\s*)?)?¥\s*(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,6})\s*(?:円)?\s*(?:内|外|軽|[A-Z※*])?\s*[）)]?\s*$/i.test(candidateLine))continue;
       var monetary=[...candidateLine.matchAll(/(?:¥|￥|\\)\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,6})(?![0-9,])/g)].map(function(m){return Number(m[1].replace(/,/g,""))}).filter(function(n){return n>0&&n<=100000});
@@ -2184,7 +2198,8 @@ function analyzeAmount(text,extraText){
   });
   var labeledPaid=[];
   lines.forEach(function(line){
-    if(/(?:楽天\s*(?:ペイ|ペー|ベイ|べイ)|(?:^|\s)(?:合\s*計|総\s*合\s*計|税込合計))/.test(line)&&!/(?:ポイント|対象|割引|値引|小\s*計)/.test(line)){
+    if(receiptPointLine(line)||receiptDiscountSummaryLine(line))return;
+    if(/(?:楽天\s*(?:ペイ|ペー|ベイ|べイ)|(?:^|\s)(?:合\s*計|総\s*合\s*計|税込合計))/.test(line)&&!/(?:対象|割引|値引|小\s*計)/.test(line)){
       var paid=numberFromLine(line);if(paid>0)labeledPaid.push(paid);
     }
   });
@@ -2527,7 +2542,8 @@ function amountFromText(text){
   return analyzeAmount(text,"").amount;
 }
 function paymentFromText(text){
-  var original=normalize(text),nfkc=original.normalize?original.normalize("NFKC"):original;
+  var original=normalize(text).split("\n").filter(function(line){return !receiptPointLine(line)}).join("\n");
+  var nfkc=original.normalize?original.normalize("NFKC"):original;
   var compact=nfkc.replace(/[\s　._\-・:：/]+/g,""),t=nfkc.toLowerCase(),tc=compact.toLowerCase();
   if(/楽天\s*(?:pay|ペイ|ベイ|べイ|ヘイ|へイ)/i.test(nfkc)||/楽天(?:pay|ペイ|ベイ|べイ|ヘイ|へイ)/i.test(compact)||/rakuten\s*pay/i.test(t)||/rakutenpay/i.test(tc))return"rakutenpay";
   if(/楽\s*天\s*(?:p\s*a\s*y|ペ\s*イ|べ\s*イ|へ\s*イ)/i.test(nfkc))return"rakutenpay";
@@ -2985,7 +3001,7 @@ function discountAmountFromLine(line){
   var s=ocrMoneyClean(String(line||""));
   // Promotional survey coupons and coupon serial numbers are never sale
   // discounts, even when OCR puts digits directly beside "クーポン".
-  if(receiptIsPromotionalCoupon(s))return 0;
+  if(receiptIsPromotionalCoupon(s)||receiptPointUnits(s))return 0;
   // "After-discount price" and "before-discount price" are prices, not
   // discount amounts. A percentage alone is not a printed yen amount either.
   if(/(?:値引|割引)\s*(?:前|後)/.test(s))return 0;
@@ -3037,7 +3053,7 @@ function receiptDiscountAmount(text,expected){
   return info.values.length?info.values[0]:0;
 }
 function receiptDiscountSummaryLine(line){
-  return /(?:値引|割引)(?:額)?\s*合計|合計\s*(?:値引|割引)/.test(line);
+  return /(?:値引(?:額)?|割引(?:額)?|値下(?:げ)?額)\s*(?:合|小)\s*計|(?:合|小)\s*計\s*(?:値引|割引|値下(?:げ)?額)(?!\s*[前後])/.test(line);
 }
 function receiptMultipleDiscounts(sources,initialRows,amountInfo,amount,shop){
   // Retain occurrences inside one OCR source, but never add separate passes.
@@ -3063,9 +3079,9 @@ function receiptMultipleDiscounts(sources,initialRows,amountInfo,amount,shop){
         referenced=targets.length===1?targets[0]:null;line=reference.rest;active=true;
       }
       line=ocrMoneyClean(line);
-      if(receiptIsPromotionalCoupon(line)||receiptMarkdownPriceLine(line)||/(?:値引|割引)\s*(?:前|後)/.test(line)){current=null;return}
+      if(receiptIsPromotionalCoupon(line)||receiptPointUnits(line)||receiptMarkdownPriceLine(line)||/(?:値引|割引)\s*(?:前|後)/.test(line)){current=null;return}
       if(/値引|割引|値下(?:げ)?額|クーポン/.test(line)){
-        var n=discountAmountFromLine(line),amountLine=line.replace(/[0-9]+(?:[.,][0-9]+)?\s*[%％]/g," "),m=amountLine.match(/(?:値引|割引|値下(?:げ)?額|クーポン)(?:額)?(?:合計)?\s*[:：]?\s*¥?\s*[-−ー]?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})\s*(?:円)?\s*$/);
+        var n=discountAmountFromLine(line),amountLine=line.replace(/[0-9]+(?:[.,][0-9]+)?\s*[%％]/g," "),m=amountLine.match(/(?:値引|割引|値下(?:げ)?額|クーポン)(?:額)?(?:\s*(?:合|小)\s*計)?\s*[:：]?\s*(?:[-−ー]\s*¥?|¥\s*[-−ー]?)?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})\s*(?:円)?\s*$/);
         if(!n||!m||Number(m[1].replace(/,/g,""))!==n){invalid=true;current=null;return}
         amounts[n]=true;
         if(receiptDiscountSummaryLine(line)){summaries.push(n);current=null;return}
@@ -3191,7 +3207,7 @@ function discountedSingleItem(rows,text,amount){
 function receiptTenderedAmount(text,total){
   total=Number(total||0);var vals=[];
   normalize(text).split("\n").forEach(function(line){
-    line=ocrMoneyClean(line.trim());if(!line)return;
+    line=ocrMoneyClean(line.trim());if(!line||receiptPointLine(line))return;
     if(!/(?:現金|cash|お?預り|預り|預かり)/i.test(line))return;
     var n=numberFromLine(line);if(n>=total&&n<=1000000)vals.push(n);
   });

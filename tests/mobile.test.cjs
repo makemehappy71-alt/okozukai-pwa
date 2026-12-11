@@ -21,6 +21,7 @@ const mobileCases = [
   { width: 412, amount: 1280, adjustment: 'markdown', body: 'テスト"緑茶\n値下(元 ¥2,500) ¥1,280\n小計 1点 ¥1,280\n合計 ¥1,280\n楽天ペイ ¥1,280' },
   { width: 412, amount: 1320, adjustment: 'discount', body: 'テスト"緑茶 ¥2,500\n値引 ¥1,280\n歯ブラシ ¥100\n小計 2点 ¥1,320\n合計 ¥1,320\n楽天ペイ ¥1,320' },
   { width: 412, amount: 1200, adjustment: 'multi-item', body: 'テスト"緑茶 ¥1,000\n商品値引 ¥100\n歯ブラシ ¥500\n商品値引 ¥200\n値引合計 ¥300\n小計 2点 ¥1,200\n合計 ¥1,200\n楽天ペイ ¥1,200' },
+  { width: 412, amount: 440, adjustment: 'accounting-lines', body: '緑茶 ¥300\n商品値引 -¥100\n歯ブラシ ¥200\n割引小計 -¥100\n小計 2点 ¥400\n消費税 ¥40\n合計 ¥440\n楽天ペイ ¥440\n合計 600P\nポイント値引 100P\nバーコード決済 ポイント利用 ¥100' },
   { width: 412, amount: 1200, adjustment: 'multi-unassigned', body: 'テスト"緑茶 ¥1,000\n歯ブラシ ¥500\n会員値引 ¥100\nクーポン割引 ¥200\n小計 2点 ¥1,200\n合計 ¥1,200\n楽天ペイ ¥1,200' },
   { width: 412, amount: 1700, adjustment: 'repeat-code', body: 'テスト"緑茶\n2200083271771 1 ¥1,000\n商品値引 ¥100\nテスト"緑茶\n2200083271702 1 ¥1,000\n商品値引 ¥200\n小計 2点 ¥1,700\n合計 ¥1,700\n楽天ペイ ¥1,700' },
   { width: 412, amount: 1900, adjustment: 'repeat-unassigned', body: 'テスト"緑茶 ¥1,000\n商品値引 ¥100\nテスト"緑茶 ¥1,000\n小計 2点 ¥1,900\n合計 ¥1,900\n楽天ペイ ¥1,900' },
@@ -570,6 +571,9 @@ for (const { width, amount, body, mixedTax = false, codePrice = false, adjustmen
           assert.equal(await page.locator('#receiptSplitEnabled').count(), 0);
           assert.equal(rows.some(row => row.autoConfirmed), false);
         }
+      } else if (adjustment === 'accounting-lines') {
+        const rows = await page.locator('#receiptOCRPanel').evaluate(el => JSON.parse(el.dataset.itemRows));
+        assert.deepEqual(rows.map(row => [row.name, row.total]), [['緑茶', 300], ['歯ブラシ', 200]]);
       } else if (adjustment === 'multi-item' || adjustment === 'multi-unassigned') {
         const rows = await page.locator('#receiptOCRPanel').evaluate(el => JSON.parse(el.dataset.itemRows));
         assert.deepEqual(rows.map(row => row.total), [1000, 500]);
@@ -656,6 +660,11 @@ for (const { width, amount, body, mixedTax = false, codePrice = false, adjustmen
         assert.equal(plan.rows.reduce((sum, row) => sum + row.originalNet, 0), 2600);
         assert.equal(plan.rows.reduce((sum, row) => sum + row.discount, 0), 1280);
         assert.equal(plan.rows.reduce((sum, row) => sum + row.gross, 0), 1320);
+      }
+      if (adjustment === 'accounting-lines') {
+        const plan = JSON.parse(await page.locator('#receiptSplitPlan').inputValue());
+        assert.equal(plan.total, 440);
+        assert.deepEqual(plan.rows.map(row => [row.name, row.discount, row.gross]), [['テスト緑茶', 100, 220], ['歯ブラシ', 0, 220]]);
       }
       if (adjustment === 'multi-item') {
         const plan = JSON.parse(await page.locator('#receiptSplitPlan').inputValue());

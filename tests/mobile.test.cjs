@@ -22,6 +22,7 @@ const mobileCases = [
   { width: 412, amount: 1320, adjustment: 'discount', body: 'テスト"緑茶 ¥2,500\n値引 ¥1,280\n歯ブラシ ¥100\n小計 2点 ¥1,320\n合計 ¥1,320\n楽天ペイ ¥1,320' },
   { width: 412, amount: 1200, adjustment: 'multi-item', body: 'テスト"緑茶 ¥1,000\n商品値引 ¥100\n歯ブラシ ¥500\n商品値引 ¥200\n値引合計 ¥300\n小計 2点 ¥1,200\n合計 ¥1,200\n楽天ペイ ¥1,200' },
   { width: 412, amount: 440, adjustment: 'accounting-lines', body: '緑茶 ¥300\n商品値引 -¥100\n歯ブラシ ¥200\n割引小計 -¥100\n小計 2点 ¥400\n消費税 ¥40\n合計 ¥440\n楽天ペイ ¥440\n合計 600P\nポイント値引 100P\nバーコード決済 ポイント利用 ¥100' },
+  { width: 412, amount: 300, adjustment: 'combined-payment-review', body: '緑茶 ¥300\n歯ブラシ ¥200\nポイント利用 50P\n楽天ペイ ¥300\nクレジット ¥150' },
   { width: 412, amount: 1200, adjustment: 'multi-unassigned', body: 'テスト"緑茶 ¥1,000\n歯ブラシ ¥500\n会員値引 ¥100\nクーポン割引 ¥200\n小計 2点 ¥1,200\n合計 ¥1,200\n楽天ペイ ¥1,200' },
   { width: 412, amount: 1700, adjustment: 'repeat-code', body: 'テスト"緑茶\n2200083271771 1 ¥1,000\n商品値引 ¥100\nテスト"緑茶\n2200083271702 1 ¥1,000\n商品値引 ¥200\n小計 2点 ¥1,700\n合計 ¥1,700\n楽天ペイ ¥1,700' },
   { width: 412, amount: 1900, adjustment: 'repeat-unassigned', body: 'テスト"緑茶 ¥1,000\n商品値引 ¥100\nテスト"緑茶 ¥1,000\n小計 2点 ¥1,900\n合計 ¥1,900\n楽天ペイ ¥1,900' },
@@ -516,6 +517,38 @@ for (const { width, amount, body, mixedTax = false, codePrice = false, adjustmen
       assert(await page.locator('#receiptCropPreview').isVisible());
       await page.locator('#receiptCropReadBtn').click();
       await page.locator('#receiptApplyBtn').waitFor();
+      if (adjustment === 'combined-payment-review') {
+        assert.equal(await page.locator('#receiptAmount').inputValue(), '');
+        assert.equal(await page.locator('#receiptPayment').inputValue(), '');
+        assert.equal(await page.locator('.receipt-amount-warning').isVisible(), true);
+        assert.equal(await page.locator('#receiptSplitEnabled').count(), 0);
+        async function blockedApply(message) {
+          const dismissed = page.waitForEvent('dialog').then(async dialog => {
+            const text = dialog.message();
+            await dialog.dismiss();
+            return text;
+          });
+          await page.locator('#receiptApplyBtn').click();
+          assert.match(await dismissed, message);
+          assert.equal(await page.locator('#txAmount').inputValue(), '');
+        }
+        await blockedApply(/合計金額を確認/);
+        await page.locator('#receiptAmount').fill(expectedAmount);
+        await blockedApply(/口座を選んで/);
+        await page.locator('#receiptPayment').selectOption('rakutenpay');
+        for (const checkbox of await page.locator('.receipt-product-review-confirm').all()) await checkbox.check();
+        await page.locator('#receiptApplyBtn').click();
+        assert.equal(await page.locator('#txAmount').inputValue(), expectedAmount);
+        assert.equal(await page.locator('#receiptSplitPlan').count(), 0);
+        assert.deepEqual(await page.evaluate(async () => ({
+          transactions: JSON.stringify(state.transactions),
+          mirror: localStorage.getItem('okozukai_v321_mirror'),
+          indexedDB: JSON.stringify(await idbReadCurrent())
+        })), { transactions: snapshot.transactions, mirror: snapshot.mirror, indexedDB: snapshot.indexedDB });
+        assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('okozukaiReceiptProductDictionaryV1')).some(row => row.name === '既存の学習商品' && row.confirmedCount === 4)), true);
+        assert.deepEqual(errors, []);
+        return;
+      }
       assert.equal(await page.locator('#receiptAmount').inputValue(), expectedAmount);
       assert.equal(await page.locator('#receiptShop').inputValue(), 'ヤオコー東大和店');
       assert.equal(await page.locator('#receiptDate').inputValue(), '2026-10-10');

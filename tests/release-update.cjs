@@ -82,6 +82,15 @@ test('published PWA upgrade preserves saved data, refreshes OCR assets and works
     assert.equal(accounting.amount, 440);
     assert.equal(accounting.subtotal, 400);
     assert.deepEqual(accounting.splitRows.map(row => [row.discount, row.gross]), [[100, 220], [0, 220]]);
+    const combined = await page.evaluate(() => {
+      const body = 'ヤオコー東大和店\n緑茶 ¥300\n歯ブラシ ¥200\nポイント利用 50P\n楽天ペイ ¥300\nクレジット ¥150';
+      return [body, '合計 ¥500\n' + body].map(text => {
+        const { amount, amountReviewRequired, paymentCandidate } = receiptFeature.parseReceiptText(text, '2026-12-12');
+        return [amount, amountReviewRequired, paymentCandidate];
+      });
+    });
+    assert.deepEqual(combined, [[0, true, ''], [500, false, '']]);
+    await verifyData();
     assert.deepEqual(errors, []);
     const out = path.join(root, '.test-artifacts');fs.mkdirSync(out, { recursive: true });
     fs.writeFileSync(path.join(out, 'release-pwa-update.json'), JSON.stringify({ from: 'v3.71.19', to: 'v3.71.20', schema: 12, dataPreserved: true, dictionaryPreserved: true, unrelatedCachePreserved: true, ocrAssetsMatch: true, offline: true }, null, 2));

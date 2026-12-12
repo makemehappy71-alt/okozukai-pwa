@@ -2112,8 +2112,79 @@ function receiptTaxBuckets(text,details){
     return{rate:Number(b.rate),target:target,tax:tax,net:net,gross:gross,mode:b.mode};
   }).filter(function(b){return b.rate&&b.target>0&&b.tax>=0&&b.gross>0}).sort(function(a,b){return a.rate-b.rate});
 }
-function analyzeAmount(text,extraText){
-  var allText=normalize([text,extraText].filter(Boolean).join("\n")),lines=allText.split("\n").map(function(x){return ocrMoneyClean(x.trim())}).filter(Boolean),map={},subtotal=0,preDiscountTotal=0,tax=0,taxIncluded=false,subtotalTaxMode="";
+function receiptCombinedPayment(lines,sources){
+  var methodLabel=/^(楽天\s*(?:ペイ|ペー|ベイ|pay)|paypay|d払い|au\s*pay|バー\s*コード\s*決済|QR\s*(?:コード|決済)|クレジット(?:カード)?|カード決済|visa|mastercard|JCB|交通系\s*IC|suica|pasmo|現金|cash)(?=\s|[:：¥0-9支お]|$)/i;
+  var methodAmount=/^\s*(?:お?支払(?:い)?(?:額|金額)?)?\s*[:：]?\s*¥?\s*[0-9][0-9,]*\s*(?:円)?\s*$/;
+  function positivePointUse(line){
+    var match=line.match(/^(?:[a-z]+|楽天)?\s*(?:ポイント\s*(?:利用|使用|充当|支払(?:い)?)|利用\s*(?:ポイント|P))\s*[:：]?\s*¥?\s*([0-9][0-9,]*)/i);
+    return match&&Number(match[1].replace(/,/g,""))>0;
+  }
+  var pointUse=lines.some(positivePointUse)||sources.some(function(source){return receiptAccountingLines(source).some(positivePointUse)});
+  var methods=new Set(),qrMethods=new Set();
+  function addMethod(label){
+    if(/バー\s*コード|^QR/i.test(label)){qrMethods.add("generic");return}
+    if(/^(?:楽天|paypay|d払い|au\s*pay)/i.test(label)){
+      qrMethods.add(/^楽天/.test(label)?"rakutenpay":label.toLowerCase().replace(/\s+/g,""));return;
+    }
+    methods.add(paymentFromText(label)||label.toLowerCase());
+  }
+  lines.forEach(function(line,index){
+    if(receiptPointLine(line)||receiptDiscountSummaryLine(line))return;
+    var method=line.match(methodLabel);
+    if(!method)return;
+    var rest=line.slice(method[0].length);
+    var following=lines[index+1]||"";
+    if(methodAmount.test(rest)&&labeledMoney(rest)>0){
+      addMethod(method[0]);
+    }else if(!rest.trim()&&/^お?支払/.test(following)&&methodAmount.test(following)&&labeledMoney(following)>0){
+      addMethod(method[0]);
+    }
+  });
+  // Generic QR labels can repeat a named service. An actual points redemption
+  // can make even a single remaining payment a partial amount.
+  if(qrMethods.size>1)qrMethods.delete("generic");
+  var methodCount=methods.size+qrMethods.size;
+  if(!(pointUse&&methodCount>0)&&methodCount<2)return null;
+
+  var money="\\s*[:：]?\\s*(?:¥\\s*)?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})\\s*(?:円)?$";
+  // 「お支払額」 can label the balance after applying points or a payment portion.
+  var totalPattern=new RegExp("^(?:(?:総\\s*)?(?:税込\\s*)?合\\s*計(?:金額)?|お買上(?:げ)?額)"+money);
+  var subtotalPattern=new RegExp("^(?:(税込|税抜)\\s*)?小\\s*計(?:\\s*(税込|税抜))?(?:\\s*[0-9]{1,3}\\s*(?:点|品))?"+money);
+  var taxPattern=new RegExp("^消費税(?:額|等)?"+money);
+  var totals=new Set();
+  function value(match){return Number(match[match.length-1].replace(/,/g,""))}
+  sources.forEach(function(source){
+    var inclusive=new Set(),exclusive=new Set(),taxes=new Set();
+    var sourceLines=receiptAccountingLines(source);
+    var laterDiscount=false;
+    // A subtotal preceding a deduction is not proof of the final amount.
+    sourceLines.reverse().forEach(function(line){
+      var total=line.match(totalPattern);
+      if(total&&value(total)>0)totals.add(value(total));
+      var sub=line.match(subtotalPattern),tax=line.match(taxPattern);
+      if(sub&&!laterDiscount&&value(sub)>0){
+        var mode=sub[1]||sub[2];
+        if(mode==="税込")inclusive.add(value(sub));
+        if(mode==="税抜")exclusive.add(value(sub));
+      }
+      if(tax)taxes.add(value(tax));
+      if(discountAmountFromLine(line)>0)laterDiscount=true;
+    });
+    inclusive.forEach(function(amount){totals.add(amount)});
+    if(exclusive.size&&taxes.size===1){
+      var tax=taxes.values().next().value;
+      exclusive.forEach(function(amount){totals.add(amount+tax)});
+    }
+  });
+  var amount=totals.size===1?totals.values().next().value:0;
+  return{amount:amount<=1000000?amount:0};
+}
+function receiptAccountingLines(text){
+  return normalize(text).split("\n").map(function(x){return ocrMoneyClean(x.trim())}).filter(Boolean);
+}
+function analyzeAmount(text,extraText,proofSources){
+  var allText=normalize([text,extraText].filter(Boolean).join("\n")),lines=receiptAccountingLines(allText),map={},subtotal=0,preDiscountTotal=0,tax=0,taxIncluded=false,subtotalTaxMode="";
+  var combined=receiptCombinedPayment(lines,proofSources||[text,extraText]);
   var taxBucketDetails={},taxBuckets=receiptTaxBuckets(allText,taxBucketDetails);
   function add(n,label,score,line){
     n=Number(n||0);if(!n||n>1000000)return;
@@ -2265,6 +2336,10 @@ function analyzeAmount(text,extraText){
   if(best){
     if(best.score>=180||(best.labels.total&&(best.labels.payment||best.labels.barcodePayment))||best.labels.subtotalTaxMatch)confidence="high";
     else if(best.score>=100)confidence="medium";
+  }
+  if(combined){
+    var verified=combined.amount&&map[combined.amount];
+    return{amount:combined.amount,confidence:combined.amount?"high":"low",score:verified?verified.score:0,subtotal:subtotal,preDiscountTotal:preDiscountTotal,tax:tax,taxIncluded:taxIncluded,taxBuckets:taxBuckets,candidates:cand,combinedPayment:true};
   }
   return{amount:best?best.amount:0,confidence:confidence,score:best?best.score:0,subtotal:subtotal,preDiscountTotal:preDiscountTotal,tax:tax,taxIncluded:taxIncluded,taxBuckets:taxBuckets,candidates:cand};
 }
@@ -3279,7 +3354,11 @@ function parseReceiptText(input,baseDate){
   // Prefer corroborated tax values that survive in independent item/middle
   // passes even when the merged/full pass misreads ¥50 as ¥60. Payment and
   // subtotal still must reconcile; no tax is invented from the gap alone.
-  var amountInfo=analyzeAmount(purchaseRaw||raw,[purchaseBottom,purchasePayment].filter(Boolean).join("\n")),amount=amountInfo.amount;
+  var amountProofSources=(obj&&Array.isArray(obj.diagnostics)?obj.diagnostics:[]).filter(function(d){
+    return /^(?:全体$|分割\s*[0-9]+|支払方法[0-9]+|金額再確認|金額行・全幅)/.test(String(d&&d.label||""))&&!/数字/.test(d.label);
+  }).map(function(d){return receiptPurchaseSectionText(d.text)});
+  if(!amountProofSources.length)amountProofSources=[purchaseWhole||purchaseRaw||raw,purchaseBottom,receiptPurchaseSectionText(paymentText)];
+  var amountInfo=analyzeAmount(purchaseRaw||raw,[purchaseBottom,purchasePayment].filter(Boolean).join("\n"),amountProofSources),amount=amountInfo.amount;
   // Only revisit tax when the normal OCR disagrees with a separately read paid
   // total. Reading every item crop on every receipt can change valid totals.
   // Here we accept a different tax only if a labelled tax row in another OCR
@@ -3289,7 +3368,7 @@ function parseReceiptText(input,baseDate){
      (amountInfo.taxIncluded||amountInfo.subtotal+Number(amountInfo.tax||0)!==amount)){
     var supplement=[purchaseBottom,purchasePayment,purchaseMiddle,purchaseItem,purchaseWhole].filter(Boolean).join("\n");
     if(supplement){
-      var recon=analyzeAmount(purchaseRaw||raw,supplement);
+      var recon=analyzeAmount(purchaseRaw||raw,supplement,amountProofSources);
       if(recon.amount===amount&&recon.subtotal===amountInfo.subtotal&&
          !recon.taxIncluded&&recon.tax>0&&recon.subtotal+recon.tax===amount){
         amountInfo.tax=recon.tax;amountInfo.taxIncluded=false;
@@ -3297,7 +3376,7 @@ function parseReceiptText(input,baseDate){
       }
     }
   }
-  var payment=verifiedMerchantPaymentFromText(shop,[purchasePayment,purchaseRaw,purchaseWhole,purchaseBottom].filter(Boolean).join("\n"))||paymentFromText(purchasePayment)||paymentFromText(purchaseRaw)||paymentFromSources(bottom,raw,whole);
+  var payment=amountInfo.combinedPayment?"":verifiedMerchantPaymentFromText(shop,[purchasePayment,purchaseRaw,purchaseWhole,purchaseBottom].filter(Boolean).join("\n"))||paymentFromText(purchasePayment)||paymentFromText(purchaseRaw)||paymentFromSources(bottom,raw,whole);
 
   // Product extraction is deliberately separate from payment/header parsing.
   // Middle-section candidates get the strongest priority. Whole/raw are fallback
@@ -3329,7 +3408,7 @@ function parseReceiptText(input,baseDate){
   }
   initialRows=initialRows.filter(function(x){return !isChangeCueText(String(x.name||""))&&!receiptBrokenTotalLabel(String(x.name||""))&&!receiptBrokenTotalLabel(String(x.rawName||""));});
   // Structural change detection: if tender - total equals a parsed row, it is change even when OCR mangles its label.
-  initialRows=removeDerivedChangeRows(initialRows,receiptAllText,amount);
+  if(!amountInfo.combinedPayment)initialRows=removeDerivedChangeRows(initialRows,receiptAllText,amount);
   var explicitPreDiscountRaw=Number(amountInfo.preDiscountTotal||receiptPreDiscountTotal(receiptAllText)||0);
   var directDiscount=receiptDiscountAmount(receiptAllText);
   var ignoredPromotionalCoupons=receiptAllText.split("\n").filter(function(line){return receiptIsPromotionalCoupon(line)}).length;
@@ -3339,7 +3418,8 @@ function parseReceiptText(input,baseDate){
   var receiptWideDiscount=multipleDiscounts.active?multipleDiscounts.total:directDiscount||(structuralDiscount>0&&structuralDiscount<=(amountInfo.subtotal||amount||100000)?structuralDiscount:0);
   var preDiscountDecision=validatedPreDiscountTotal(explicitPreDiscountRaw,amountInfo.subtotal,receiptWideDiscount);
   var explicitPreDiscount=Number(preDiscountDecision.value||0),merchandiseAccountingTarget=explicitPreDiscount||amountInfo.subtotal||0;
-  var accountingStructureValid=!!(amountInfo.subtotal&&merchandiseAccountingTarget&&merchandiseAccountingTarget-(receiptWideDiscount||0)===amountInfo.subtotal&&(!amount||(amountInfo.taxIncluded?amountInfo.subtotal===amount:amountInfo.subtotal+(amountInfo.tax||0)===amount)));
+  var accountingStructureValid=!!(amountInfo.subtotal&&merchandiseAccountingTarget&&merchandiseAccountingTarget-(receiptWideDiscount||0)===amountInfo.subtotal&&
+    ((!amount&&!amountInfo.combinedPayment)||(amountInfo.taxIncluded?amountInfo.subtotal===amount:amountInfo.subtotal+(amountInfo.tax||0)===amount)));
   var selectionSubtotal=Number(amountInfo.subtotal||0);
   // If an otherwise clear one-item receipt lacks a readable 小計, a known
   // total still bounds the merchandise subset; unmatched rows remain untrusted.
@@ -3472,7 +3552,7 @@ function parseReceiptText(input,baseDate){
   rows=normalizeMegaTachikawaRows(shop,rows);
   // Final guard: payment/change lines must never survive into visible product candidates.
   rows=rows.filter(function(x){return !isChangeCueText(String(x.name||""))&&!isQuantityDescriptorName(String(x.name||""))&&!receiptBrokenTotalLabel(String(x.name||""))&&!receiptBrokenTotalLabel(String(x.rawName||""));});
-  rows=removeDerivedChangeRows(rows,receiptAllText,amount);
+  if(!amountInfo.combinedPayment)rows=removeDerivedChangeRows(rows,receiptAllText,amount);
   // Original prices may exceed payment only when the complete basket exactly
   // reconciles with the printed subtotal, discount and tax. Otherwise reject it.
   var finalRowSum=rows.reduce(function(a,x){return a+Number(x.total||0)},0);
@@ -3521,7 +3601,7 @@ function parseReceiptText(input,baseDate){
   var detailValue=detailProductAllowed?items.slice(0,2).join("・")+(items.length>2?"ほか":""):detailFallback;
   if(detailProductAllowed&&items.length>=3&&productConfidence.level==="high")detailValue=compactReceiptDetail(shop,cat,items.length,actualItemCount);
   var subtotalTaxMatch=!!(amountInfo.subtotal&&amountInfo.tax&&(amountInfo.taxIncluded?amountInfo.subtotal===amount:amountInfo.subtotal+amountInfo.tax===amount));
-  var splitRows=itemSetComplete?allocateReceiptRows(rows,amountInfo.subtotal,amountInfo.tax,amount,shop,amountInfo.taxIncluded,amountInfo.taxBuckets,itemDiscounts||undefined):[];
+  var splitRows=itemSetComplete&&!amountInfo.combinedPayment?allocateReceiptRows(rows,amountInfo.subtotal,amountInfo.tax,amount,shop,amountInfo.taxIncluded,amountInfo.taxBuckets,itemDiscounts||undefined):[];
   var diag=obj&&obj.diagnostics||[];var diagnosticText=diag.map(function(d,i){return"--- PASS "+(i+1)+" / "+d.label+" ---\n"+(d.text||"(空)")}).join("\n\n");
   var debugText=maskReceiptDebugText([diagnosticText,originalRaw?"--- 統合OCR ---\n"+originalRaw:"",shopText?"--- 店名専用OCR統合 ---\n"+shopText:"",originalItemText?"--- 商品専用OCR統合 ---\n"+originalItemText:"",originalPaymentText?"--- 支払専用OCR統合 ---\n"+originalPaymentText:""].filter(Boolean).join("\n\n"));
   var dictionaryAutoConfirmed=!!(dictionaryInference&&dictionaryInference.name&&rows.some(function(x){return !!x.autoConfirmed&&x.name===dictionaryInference.name}));
@@ -3531,7 +3611,7 @@ function parseReceiptText(input,baseDate){
   var candidateList=dictionaryInference&&dictionaryInference.name?[dictionaryInference.name].concat(dictionaryInference.alternatives||[]):focusConsensus&&focusConsensus.candidates||[];
   candidateList=candidateList.filter(function(x,i,a){return x&&a.indexOf(x)===i}).slice(0,3);
   var diagnosticStages={taxReviewSource:taxReviewSource,dateSource:dateSource,hasSubtotal:Number(amountInfo.subtotal||0)>0,reviewTarget:reviewTarget,initialRows:initialRows.length,chosenRows:itemChoice.rows.length,finalRows:rows.length,merchantHint:finalMerchantHint,promoCouponIgnored:ignoredPromotionalCoupons,recognizedDiscount:receiptWideDiscount,fkShop:fkDiagnostic.shopOk,fkAmount:fkDiagnostic.amountOk,fkPayment:fkDiagnostic.paid,fkProduct:fkDiagnostic.strong,fkFlavor:fkDiagnostic.flavor,fkCount:fkDiagnostic.countOk,productPasses:fkDiagnostic.productPasses,janPairs:janNameReview.pairs,janNameRepairs:janNameReview.applied};
-  return{discountStatus:!multipleDiscounts.active?"legacy":!multipleDiscounts.resolved?"unresolved":itemDiscounts?"attributed":"total_only",discountReviewRequired:discountReviewRequired,discountAttributionConfirmed:!!itemDiscounts,discountReason:multipleDiscounts.reason,rawText:originalRaw,wrappedIdRecoveryCount:Object.keys(wrappedIds).length,debugText:debugText,date:date,dateSource:dateSource,diagnosticStages:diagnosticStages,reviewTarget:reviewTarget,shop:shop,verifiedBasketRecovered:!!(verifiedBasket&&verifiedBasket.rows&&verifiedBasket.rows.length),amount:amount,amountConfidence:amountInfo.confidence,amountScore:amountInfo.score,subtotal:amountInfo.subtotal,preDiscountTotal:explicitPreDiscount,preDiscountOCR:explicitPreDiscountRaw,preDiscountSource:preDiscountDecision.source,preDiscountConflict:!!preDiscountDecision.conflict,discount:receiptWideDiscount,accountingStructureValid:accountingStructureValid,tax:amountInfo.tax,taxIncluded:!!amountInfo.taxIncluded,taxBuckets:amountInfo.taxBuckets||[],subtotalTaxMatch:subtotalTaxMatch,paymentCandidate:payment,categoryCandidate:cat,items:items,itemRows:rows,splitRows:splitRows,itemSum:itemSum,merchandiseTarget:merchandiseTarget,itemSetComplete:itemSetComplete,expectedItemCount:expectedItemCount,actualItemCount:actualItemCount,itemQuantityMatch:itemQuantityMatch,autoConfirmedItemCount:autoConfirmedItemCount,itemSubtotalMatch:!!(amountInfo.subtotal&&itemSum===amountInfo.subtotal),itemPreDiscountMatch:!!(amountInfo.subtotal&&receiptWideDiscount>0&&itemSum===amountInfo.subtotal+receiptWideDiscount),gapRecovered:!!gapRecovery.recovered,gapRecoveredAmount:Number(gapRecovery.gap||0),gapRecoveredName:gapRecovery.recoveredName||"",learnedGapRecovered:!!learnedGapRecovery.recovered,learnedGapRecoveredAmount:Number(learnedGapRecovery.gap||0),learnedGapRecoveredName:learnedGapRecovery.recoveredName||"",productConfidenceLevel:productConfidence.level,highConfidenceItemCount:productConfidence.high,mediumConfidenceItemCount:productConfidence.medium,requiresProductReview:productConfidence.requiresReview,productReviewRecommended:productConfidence.reviewRecommended,detail:detailValue,productReadFailed:productReadFailed,productLowConfidence:productLowConfidence,lowConfidenceItemCount:lowConfidenceItemCount,productCandidateStatus:candidateStatus,productCandidateSource:candidateSource,productCandidateAutoConfirmed:dictionaryAutoConfirmed,productCandidates:candidateList,productCandidateReason:dictionaryAutoConfirmed?"learned_auto_confirmed":dictionaryInference&&dictionaryInference.name?"merchant_dictionary":focusConsensus&&focusConsensus.rejectionReason||"",tendered:receiptTenderedAmount(receiptAllText,amount),ocrMeta:obj&&obj.meta||null};
+  return{discountStatus:!multipleDiscounts.active?"legacy":!multipleDiscounts.resolved?"unresolved":itemDiscounts?"attributed":"total_only",discountReviewRequired:discountReviewRequired,discountAttributionConfirmed:!!itemDiscounts,discountReason:multipleDiscounts.reason,rawText:originalRaw,wrappedIdRecoveryCount:Object.keys(wrappedIds).length,debugText:debugText,date:date,dateSource:dateSource,diagnosticStages:diagnosticStages,reviewTarget:reviewTarget,shop:shop,verifiedBasketRecovered:!!(verifiedBasket&&verifiedBasket.rows&&verifiedBasket.rows.length),amount:amount,combinedPayment:!!amountInfo.combinedPayment,amountReviewRequired:!!amountInfo.combinedPayment&&!amount,amountConfidence:amountInfo.confidence,amountScore:amountInfo.score,subtotal:amountInfo.subtotal,preDiscountTotal:explicitPreDiscount,preDiscountOCR:explicitPreDiscountRaw,preDiscountSource:preDiscountDecision.source,preDiscountConflict:!!preDiscountDecision.conflict,discount:receiptWideDiscount,accountingStructureValid:accountingStructureValid,tax:amountInfo.tax,taxIncluded:!!amountInfo.taxIncluded,taxBuckets:amountInfo.taxBuckets||[],subtotalTaxMatch:subtotalTaxMatch,paymentCandidate:payment,categoryCandidate:cat,items:items,itemRows:rows,splitRows:splitRows,itemSum:itemSum,merchandiseTarget:merchandiseTarget,itemSetComplete:itemSetComplete,expectedItemCount:expectedItemCount,actualItemCount:actualItemCount,itemQuantityMatch:itemQuantityMatch,autoConfirmedItemCount:autoConfirmedItemCount,itemSubtotalMatch:!!(amountInfo.subtotal&&itemSum===amountInfo.subtotal),itemPreDiscountMatch:!!(amountInfo.subtotal&&receiptWideDiscount>0&&itemSum===amountInfo.subtotal+receiptWideDiscount),gapRecovered:!!gapRecovery.recovered,gapRecoveredAmount:Number(gapRecovery.gap||0),gapRecoveredName:gapRecovery.recoveredName||"",learnedGapRecovered:!!learnedGapRecovery.recovered,learnedGapRecoveredAmount:Number(learnedGapRecovery.gap||0),learnedGapRecoveredName:learnedGapRecovery.recoveredName||"",productConfidenceLevel:productConfidence.level,highConfidenceItemCount:productConfidence.high,mediumConfidenceItemCount:productConfidence.medium,requiresProductReview:productConfidence.requiresReview,productReviewRecommended:productConfidence.reviewRecommended,detail:detailValue,productReadFailed:productReadFailed,productLowConfidence:productLowConfidence,lowConfidenceItemCount:lowConfidenceItemCount,productCandidateStatus:candidateStatus,productCandidateSource:candidateSource,productCandidateAutoConfirmed:dictionaryAutoConfirmed,productCandidates:candidateList,productCandidateReason:dictionaryAutoConfirmed?"learned_auto_confirmed":dictionaryInference&&dictionaryInference.name?"merchant_dictionary":focusConsensus&&focusConsensus.rejectionReason||"",tendered:amountInfo.combinedPayment?0:receiptTenderedAmount(receiptAllText,amount),ocrMeta:obj&&obj.meta||null};
 }
 function summarizeProductConfidence(rows){
   var list=rows||[],high=0,medium=0,low=0,autoConfirmed=0;
@@ -3682,7 +3762,7 @@ function commonSplitCategory(rows){
 }
 function receiptIsReady(p,reviewModels,errorText){
   p=p||{};reviewModels=Array.isArray(reviewModels)?reviewModels:[];
-  return !errorText&&p.amountConfidence==="high"&&p.itemSetComplete===true&&p.productConfidenceLevel==="high"&&reviewModels.length===0&&Array.isArray(p.itemRows)&&p.itemRows.length>0;
+  return !errorText&&!p.combinedPayment&&p.amountConfidence==="high"&&p.itemSetComplete===true&&p.productConfidenceLevel==="high"&&reviewModels.length===0&&Array.isArray(p.itemRows)&&p.itemRows.length>0;
 }
 function shouldCompactReceiptProducts(p,reviewModels){
   p=p||{};reviewModels=Array.isArray(reviewModels)?reviewModels:[];
@@ -3851,7 +3931,10 @@ function renderResult(p,errorText){
   var readySummaryHtml=receiptReady?'<div class="receipt-ready-summary"><strong>✓ 読み取り成功</strong><span>'+e(yen(p.amount||0))+(countText?(" / "+e(countText)):"")+'</span></div>':"";
   var metaDetailsHtml=metaHtml?'<details class="receipt-technical-details"><summary>解析詳細</summary><div class="receipt-technical-body">'+metaHtml+'</div></details>':"";
   var balanceHtml='<div class="receipt-balance-review" role="status"><strong>'+e(receiptBalanceDisplay(p))+'</strong>'+(balance.hasRows?'<div class="receipt-balance-note">商品名：'+e(balance.itemStatus)+(balance.provisional?' / 商品単価は仮置き':'')+'</div>':'')+'</div>';
-  var confidenceWarn=(!Number(p.amount||0)?'<div class="warning">合計金額を特定できませんでした。金額一致とは扱わず、手入力が必要です。</div>':"")+(p.amountConfidence==="low"?'<div class="warning">金額候補の信頼度が低いため、合計金額を確認してください。</div>':"");
+  var confidenceWarn=p.amountReviewRequired?
+    '<div class="warning receipt-amount-warning">決済の内訳から合計金額を確定できません。レシートの合計金額を確認して入力してください。</div>':
+    (!Number(p.amount||0)?'<div class="warning">合計金額を特定できませんでした。金額一致とは扱わず、手入力が必要です。</div>':"")+(p.amountConfidence==="low"?'<div class="warning">金額候補の信頼度が低いため、合計金額を確認してください。</div>':"");
+  if(p.combinedPayment)confidenceWarn+='<div class="warning">複数の決済が読み取られました。記録する口座を選び、その口座から支払った金額を確認してください。</div>';
   if(p.discountReviewRequired)confidenceWarn+='<div class="warning receipt-discount-warning">'+(p.discountStatus==="total_only"?'値引合計は会計と一致していますが、商品ごとの割当を確認できません。':'複数の値引を会計と照合できません。')+'商品別の自動分割は行いません。原本の値引内容を確認してください。</div>';
   if(p.wrappedIdRecoveryCount&&p.discountAttributionConfirmed)confidenceWarn+='<div class="small receipt-wrapped-id-note">複数行の明細参照は、同じ認識元の完全な印字と照合しました。原本の値引先も確認してください。</div>';
   if(!p.date)confidenceWarn+='<div class="warning">レシートの日付を読み取れませんでした。登録前に必ず購入日を入力してください。</div>';
@@ -3932,6 +4015,7 @@ function renderResult(p,errorText){
     '<div class="receipt-result-actions"><button type="button" id="receiptRetakeBtn" class="secondary">撮り直す</button><button type="button" id="receiptCopyDiagBtn" class="secondary">診断情報をコピー</button><button type="button" id="receiptApplyBtn" class="primary">支出入力へ反映</button></div>'+
   '</div>';
   var ps=document.getElementById("receiptPayment");if(ps)ps.value=(pay==="barcode_unknown"||pay==="qr_unknown")?"":pay;
+  if(ps)ps.dataset.requiresSelection=p.combinedPayment?"1":"";
   var panelData=document.getElementById("receiptOCRPanel");if(panelData){panelData.dataset.splitRows=JSON.stringify(splitRows);panelData.dataset.itemRows=JSON.stringify(rows);panelData.dataset.productCandidateStatus=p.productCandidateStatus||"";panelData.dataset.productCandidateSource=p.productCandidateSource||"";panelData.dataset.productCandidateAutoConfirmed=p.productCandidateAutoConfirmed?"1":"";panelData.dataset.productOriginalPrice=String(rows[0]&&Number(rows[0].originalTotal||rows[0].unitPrice||0)||0)}
   var itemArea=document.getElementById("receiptItems");if(itemArea)itemArea.dataset.initialValue=items;
   var cs=document.getElementById("receiptCategory"),splitToggle=document.getElementById("receiptSplitEnabled"),categorySummary=document.getElementById("receiptCategorySummary"),fallbackCat=cat?cat.categoryId+"|||"+cat.subcategoryId:"";
@@ -3993,6 +4077,8 @@ function renderResult(p,errorText){
 function applyResult(){
   var amount=Number(document.getElementById("receiptAmount")&&document.getElementById("receiptAmount").value||0);
   if(!Number.isSafeInteger(amount)||amount<=0){alert("合計金額を確認し、1円以上の正しい金額を入力してください。");return;}
+  var paymentField=document.getElementById("receiptPayment");
+  if(paymentField&&paymentField.dataset.requiresSelection==="1"&&!paymentField.value){alert("支出を記録する口座を選んでください。");return;}
   var date=document.getElementById("receiptDate")&&document.getElementById("receiptDate").value||"";
   if(!date||!/^\d{4}-\d{2}-\d{2}$/.test(date)){alert("レシートの日付を確認して入力してください。今日の日付では自動登録しません。");return;}
   var shop=document.getElementById("receiptShop")&&document.getElementById("receiptShop").value.trim()||"";
@@ -4020,7 +4106,7 @@ function applyResult(){
     alert("商品名候補を確認してチェックするか、商品名を修正してから反映してください。");
     return;
   }
-  var pay=document.getElementById("receiptPayment")&&document.getElementById("receiptPayment").value||"";
+  var pay=paymentField&&paymentField.value||"";
   var cat=document.getElementById("receiptCategory")&&document.getElementById("receiptCategory").value||"";
   reviewLearning.forEach(function(x){rememberVerifiedProduct(shop,x.name,x.price,x.alias)});
   if(items.length===1&&((candidateConfirmed&&!candidateAutoConfirmed)||candidateEdited)){

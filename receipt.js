@@ -28,17 +28,21 @@ function setBusy(v,msg){
   ["receiptCameraBtn","receiptGalleryBtn","receiptRereadBtn","receiptApplyBtn"].forEach(function(id){var x=document.getElementById(id);if(x)x.disabled=busy});
   var s=document.getElementById("receiptOCRStatus");if(s){s.classList.toggle("busy",busy);s.textContent=msg||""}
 }
-function progress(m){
+function progress(m,passLabel){
   var p=Math.round(Number(m&&m.progress||0)*100);
   var map={"loading tesseract core":"OCRエンジンを読み込み中","initializing tesseract":"OCRを初期化中","loading language traineddata":"日本語データを読み込み中","initializing api":"文字認識を準備中","recognizing text":"レシートを読み取り中"};
   var label=map[m&&m.status]||"レシートを解析中";
-  if(ocrPassLabel)label=ocrPassLabel+" "+label;
+  var pass=passLabel===undefined?ocrPassLabel:passLabel;
+  if(pass)label=pass+" "+label;
   setBusy(true,label+"…"+(p?" "+p+"%":""));
 }
-function loadOCR(){
+function loadOCR(signal){
   if(globalThis.Tesseract&&globalThis.Tesseract.createWorker)return Promise.resolve(globalThis.Tesseract);
   if(loadPromise)return loadPromise;
+  var abort;
   loadPromise=new Promise(function(resolve,reject){
+    abort=function(){reject(new Error("OCRライブラリの読込が中断されました。"))};
+    if(signal)signal.addEventListener("abort",abort,{once:true});
     var old=document.querySelector('script[data-receipt-ocr="tesseract"]');
     if(old){
       old.addEventListener("load",function(){globalThis.Tesseract&&globalThis.Tesseract.createWorker?resolve(globalThis.Tesseract):reject(new Error("OCRライブラリを利用できません"))},{once:true});
@@ -56,6 +60,8 @@ function loadOCR(){
     var failed=document.querySelector('script[data-receipt-ocr="tesseract"]');
     if(failed)failed.remove();
     loadPromise=null;throw err;
+  }).finally(function(){
+    if(signal)signal.removeEventListener("abort",abort);
   });
   return loadPromise;
 }
@@ -68,6 +74,57 @@ function loadBitmap(file){
     img.onerror=function(){URL.revokeObjectURL(url);reject(new Error("画像を開けませんでした"))};
     img.src=url;
   });
+}
+function receiptReadAttempt(){
+  var controller=new AbortController(),timer,stopped=false,error;
+  var expired=new Promise(function(_resolve,reject){
+    error=new Error("時間内に読み取れませんでした。手入力するか、再読み取りしてください。");
+    controller.signal.addEventListener("abort",function(){reject(error)},{once:true});
+  });
+  function refresh(){
+    if(stopped)return;
+    clearTimeout(timer);
+    timer=setTimeout(function(){
+      stopped=true;
+      controller.abort();
+    },30000);
+  }
+  refresh();
+  return {
+    signal:controller.signal,
+    expired:function(){return controller.signal.aborted},
+    wait:function(start){
+      if(controller.signal.aborted)throw error;
+      return Promise.race([start(),expired]);
+    },
+    progress:function(message,label){if(!stopped){refresh();progress(message,label)}},
+    finish:function(){stopped=true;clearTimeout(timer)}
+  };
+}
+async function createReceiptWorker(attempt,passLabel){
+  var initializationFailed=false,ready=false,rejectInitialization;
+  var failed=new Promise(function(_resolve,reject){rejectInitialization=reject});
+  // A language-load error in Tesseract.js v5 can reach errorHandler while
+  // createWorker is still pending. Bring that failure back to the OCR form.
+  var start=globalThis.Tesseract.createWorker(["jpn","eng"],1,{
+    logger:function(message){
+      if(initializationFailed)return;
+      if(attempt)attempt.progress(message,passLabel());
+      else progress(message);
+    },
+    errorHandler:function(){
+      if(ready||initializationFailed)return;
+      initializationFailed=true;
+      rejectInitialization(new Error("OCRデータの読み込みに失敗しました。通信を確認して再読み取りできます。"));
+    }
+  }).then(async function(worker){
+    ready=true;
+    if(initializationFailed||(attempt&&attempt.expired())){
+      try{await worker.terminate()}catch(_e){}
+    }
+    return worker;
+  });
+  return Promise.race([start,failed]);
 }
 
 function clamp(v,min,max){return Math.max(min,Math.min(max,v))}
@@ -3823,7 +3880,7 @@ async function recheckProductCrop(){
   try{
     setBusy(true,"商品名の選択範囲だけを拡大して認識しています…");
     await loadOCR();
-    worker=await globalThis.Tesseract.createWorker(["jpn","eng"],1,{logger:progress});
+    worker=await createReceiptWorker();
     var modes=[
       {label:"カラー拡大",mode:"6",canvas:makeOCRPixelRegion(paper,0,y0,paper.width,y1,3)},
       {label:"強調拡大",mode:"6",canvas:focusedTextVariant(paper,0,y0,paper.width,y1,3.2,"contrast")},
@@ -4329,9 +4386,10 @@ async function readConfirmedReceipt(){
     if(!total||!payment)return null;
     return{total:total.value!==total.dataset.ocrValue?total.value:null,payment:payment.value!==payment.dataset.ocrValue?payment.value:null,accountAmount:accountAmount?accountAmount.value:"",combined:!!accountAmount};
   }
+  var attempt=receiptReadAttempt();
   try{
     setBusy(true,"選択範囲をOCR用に補正しています…");
-    var bundle=buildOCRBundle(),ocr=await runOCR(bundle);
+    var bundle=buildOCRBundle(),ocr=await attempt.wait(function(){return runOCR(bundle,attempt)});
     if(!active())return;
     var parsed=parseReceiptText(ocr,document.getElementById("txDate")&&document.getElementById("txDate").value||defaultDate());
     var raw=typeof ocr==="string"?ocr:ocr.text||"";
@@ -4341,22 +4399,26 @@ async function readConfirmedReceipt(){
     if(!active())return;
     renderResult({rawText:"",date:document.getElementById("txDate")&&document.getElementById("txDate").value||defaultDate(),shop:"",amount:0,paymentCandidate:"",categoryCandidate:null,items:[],itemRows:[],detail:""},err&&err.message||"レシートの読み取りに失敗しました。",manualDraft());
     setBusy(false,"レシートの読み取りに失敗しました。");
-  }finally{if(busy)setBusy(false,"")}
+  }finally{attempt.finish();if(busy)setBusy(false,"")}
 }
-async function runOCR(bundle){
-  await loadOCR();setBusy(true,"OCRを初期化しています…");
-  var worker=await globalThis.Tesseract.createWorker(["jpn","eng"],1,{logger:progress});
+async function runOCR(bundle,attempt){
+  function wait(start){return attempt?attempt.wait(start):start()}
+  var passLabel="";
+  await wait(function(){return loadOCR(attempt&&attempt.signal)});
+  var worker=await wait(function(){setBusy(true,"OCRを初期化しています…");return createReceiptWorker(attempt,function(){return passLabel})});
+  function setParameters(options){return wait(function(){return worker.setParameters(options)})}
+  function recognize(canvas,options,output){return wait(function(){return worker.recognize(canvas,options,output)})}
   var full="",parts=[],sectionMap={top:"",middle:"",bottom:""},diagnostics=[];
   try{
-    try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:"6"})}catch(_e){}
-    ocrPassLabel="全体";
-    var whole=await worker.recognize(bundle.gray||bundle,{}, {text:true,blocks:true}),full=String(whole&&whole.data&&whole.data.text||"");diagnostics.push({label:"全体",text:normalize(full)});
+    try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:"6"})}catch(_e){}
+    passLabel="全体";
+    var whole=await recognize(bundle.gray||bundle,{}, {text:true,blocks:true}),full=String(whole&&whole.data&&whole.data.text||"");diagnostics.push({label:"全体",text:normalize(full)});
     var anchored=anchoredProductSlices(bundle,whole,full),anchorMeta=anchored.anchor||null;
     for(var i=0;i<(bundle.slices||[]).length;i++){
       var sl=bundle.slices[i],num=i+1,total=bundle.slices.length;
-      ocrPassLabel="分割 "+num+"/"+total;
-      try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:sl.role==="middle"?"6":"11"})}catch(_e){}
-      var ret=await worker.recognize(sl.canvas),txt=String(ret&&ret.data&&ret.data.text||"");
+      passLabel="分割 "+num+"/"+total;
+      try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:sl.role==="middle"?"6":"11"})}catch(_e){}
+      var ret=await recognize(sl.canvas),txt=String(ret&&ret.data&&ret.data.text||"");
       parts.push(txt);diagnostics.push({label:sl.label||("分割 "+num),text:normalize(txt)});
       if(sl.role==="top")sectionMap.top=mergeOCRTexts(sectionMap.top,txt);
       else if(sl.role==="bottom")sectionMap.bottom=mergeOCRTexts(sectionMap.bottom,txt);
@@ -4367,11 +4429,11 @@ async function runOCR(bundle){
     var earlyShop=bestShopFromSources([sectionMap.top,full]),knownBrandEarly=!!shopFromText(earlyShop,true);
     if(knownBrandEarly)shopText=earlyShop;
     else for(var si=0;si<shopParts.length;si++){
-      var sp=shopParts[si];ocrPassLabel=sp.label||("店名"+(si+1));
-      try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:sp.mode||"7",tessedit_char_whitelist:sp.whitelist||""})}catch(_e){}
-      try{var sret=await worker.recognize(sp.canvas),stxt=String(sret&&sret.data&&sret.data.text||"");shopPasses++;diagnostics.push({label:sp.label||("店名"+(si+1)),text:normalize(stxt)});shopText=mergeOCRTexts(shopText,stxt)}catch(_e){}
+      var sp=shopParts[si];passLabel=sp.label||("店名"+(si+1));
+      try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:sp.mode||"7",tessedit_char_whitelist:sp.whitelist||""})}catch(_e){}
+      try{var sret=await recognize(sp.canvas),stxt=String(sret&&sret.data&&sret.data.text||"");shopPasses++;diagnostics.push({label:sp.label||("店名"+(si+1)),text:normalize(stxt)});shopText=mergeOCRTexts(shopText,stxt)}catch(_e){}
     }
-    try{await worker.setParameters({tessedit_char_whitelist:""})}catch(_e){}
+    try{await setParameters({tessedit_char_whitelist:""})}catch(_e){}
     var shopHint=bestShopFromSources([shopText,sectionMap.top,full]),focusEntries=[];
     var fastProduct=receiptStructuralFastPath(full,sectionMap.middle,sectionMap.bottom,shopHint);
     if(anchorMeta&&anchorMeta.text)focusEntries.push({family:"whole",label:"全体座標行",text:anchorMeta.text});
@@ -4387,9 +4449,9 @@ async function runOCR(bundle){
       });
     }else if(dictionaryInference&&anchorMeta&&anchorMeta.text)itemText=anchorMeta.text;
     for(var ii=0;ii<itemParts.length;ii++){
-      var ip=itemParts[ii];ocrPassLabel=ip.label||("商品"+(ii+1));
-      try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:ip.mode||"6",tessedit_char_whitelist:""})}catch(_e){}
-      try{var iret=await worker.recognize(ip.canvas),itxt=String(iret&&iret.data&&iret.data.text||"");itemPasses++;diagnostics.push({label:ip.label||("商品"+(ii+1)),text:normalize(itxt)});itemText=mergeOCRTexts(itemText,itxt)}catch(_e){}
+      var ip=itemParts[ii];passLabel=ip.label||("商品"+(ii+1));
+      try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:ip.mode||"6",tessedit_char_whitelist:""})}catch(_e){}
+      try{var iret=await recognize(ip.canvas),itxt=String(iret&&iret.data&&iret.data.text||"");itemPasses++;diagnostics.push({label:ip.label||("商品"+(ii+1)),text:normalize(itxt)});itemText=mergeOCRTexts(itemText,itxt)}catch(_e){}
     }
     if(merchantShopKey(shopHint)==="chateraise"){
       var chSlices=[
@@ -4398,10 +4460,10 @@ async function runOCR(bundle){
         {canvas:makeOCRScaledSlice(bundle.gray,.43,.72,2.2),mode:"6",label:"シャトレーゼ会計専用"}
       ];
       for(var ch=0;ch<chSlices.length;ch++){
-        var cp=chSlices[ch];ocrPassLabel=cp.label;
-        try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:cp.mode,tessedit_char_whitelist:""})}catch(_e){}
+        var cp=chSlices[ch];passLabel=cp.label;
+        try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:cp.mode,tessedit_char_whitelist:""})}catch(_e){}
         try{
-          var cret=await worker.recognize(cp.canvas),ctxt=String(cret&&cret.data&&cret.data.text||"");
+          var cret=await recognize(cp.canvas),ctxt=String(cret&&cret.data&&cret.data.text||"");
           itemPasses++;diagnostics.push({label:cp.label,text:normalize(ctxt)});
           parts.push(ctxt);
           if(ch<2)itemText=mergeOCRTexts(itemText,ctxt);
@@ -4420,10 +4482,10 @@ async function runOCR(bundle){
     for(var mg=0;mg<multiGroups.length;mg++){
       var grp=multiGroups[mg],a=grp.anchor,entries=[{family:"whole",label:"全体OCR",text:a.text}];
       for(var ms=0;ms<grp.slices.length;ms++){
-        var fp=grp.slices[ms];ocrPassLabel=fp.label;
-        try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:fp.mode||"7",tessedit_char_whitelist:""})}catch(_e){}
+        var fp=grp.slices[ms];passLabel=fp.label;
+        try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:fp.mode||"7",tessedit_char_whitelist:""})}catch(_e){}
         try{
-          var fret=await worker.recognize(fp.canvas),ftxt=normalizeAnchoredOCRText(String(fret&&fret.data&&fret.data.text||""),a.value,true);
+          var fret=await recognize(fp.canvas),ftxt=normalizeAnchoredOCRText(String(fret&&fret.data&&fret.data.text||""),a.value,true);
           itemPasses++;diagnostics.push({label:fp.label,text:ftxt||"(空)"});
           if(ftxt)entries.push({family:fp.family||fp.label,label:fp.label,text:ftxt});
         }catch(_e){}
@@ -4455,10 +4517,10 @@ async function runOCR(bundle){
     }
     var focusParts=dictionaryInference?[]:(anchored&&anchored.slices||[]);
     for(var li=0;li<focusParts.length;li++){
-      var lp=focusParts[li];ocrPassLabel=lp.label||("商品価格座標再OCR"+(li+1));
-      try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:lp.mode||"7",tessedit_char_whitelist:""})}catch(_e){}
+      var lp=focusParts[li];passLabel=lp.label||("商品価格座標再OCR"+(li+1));
+      try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:lp.mode||"7",tessedit_char_whitelist:""})}catch(_e){}
       try{
-        var lret=await worker.recognize(lp.canvas),ltxt=String(lret&&lret.data&&lret.data.text||""),normalizedFocus=normalizeAnchoredOCRText(ltxt,lp.anchorValue,lp.appendPrice);
+        var lret=await recognize(lp.canvas),ltxt=String(lret&&lret.data&&lret.data.text||""),normalizedFocus=normalizeAnchoredOCRText(ltxt,lp.anchorValue,lp.appendPrice);
         itemPasses++;diagnostics.push({label:lp.label||("商品価格座標再OCR"+(li+1)),text:normalizedFocus||normalize(ltxt)});
         if(normalizedFocus)focusEntries.push({family:"focused",label:lp.label||"",text:normalizedFocus});
       }catch(_e){}
@@ -4481,19 +4543,19 @@ async function runOCR(bundle){
     var earlyPaymentText=[sectionMap.bottom,full].filter(Boolean).join("\n"),earlyPayment=paymentFromText(sectionMap.bottom)||paymentFromText(full);
     if(earlyPayment)paymentText=earlyPaymentText;
     else for(var pi=0;pi<paymentParts.length;pi++){
-      var pp=paymentParts[pi];ocrPassLabel=pp.label||("支払方法"+(pi+1));
-      try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:pp.mode||"11"})}catch(_e){}
-      try{var pret=await worker.recognize(pp.canvas),ptxt=String(pret&&pret.data&&pret.data.text||"");paymentPasses++;diagnostics.push({label:pp.label||("支払方法"+(pi+1)),text:normalize(ptxt)});paymentText=mergeOCRTexts(paymentText,ptxt);if(paymentFromText(paymentText))break}catch(_e){}
+      var pp=paymentParts[pi];passLabel=pp.label||("支払方法"+(pi+1));
+      try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:pp.mode||"11"})}catch(_e){}
+      try{var pret=await recognize(pp.canvas),ptxt=String(pret&&pret.data&&pret.data.text||"");paymentPasses++;diagnostics.push({label:pp.label||("支払方法"+(pi+1)),text:normalize(ptxt)});paymentText=mergeOCRTexts(paymentText,ptxt);if(paymentFromText(paymentText))break}catch(_e){}
     }
     var merged=full;parts.forEach(function(x){merged=mergeOCRTexts(merged,x)});
     var amountPasses=0,amountText="",beforeAmount=analyzeAmount(merged,[itemText,paymentText].filter(Boolean).join("\n"));
     if(!beforeAmount.amount||beforeAmount.confidence==="low"){
       var moneyParts=bundle.amountSlices||[];
       for(var mi=0;mi<moneyParts.length;mi++){
-        var mp=moneyParts[mi],numericOnly=/数字/.test(mp.label||"");ocrPassLabel=mp.label||("金額再確認 "+(mi+1));
-        try{await worker.setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:mp.mode||"6",tessedit_char_whitelist:mp.whitelist||""})}catch(_e){}
+        var mp=moneyParts[mi],numericOnly=/数字/.test(mp.label||"");passLabel=mp.label||("金額再確認 "+(mi+1));
+        try{await setParameters({preserve_interword_spaces:"1",tessedit_pageseg_mode:mp.mode||"6",tessedit_char_whitelist:mp.whitelist||""})}catch(_e){}
         try{
-          var mr=await worker.recognize(mp.canvas),mt=normalize(String(mr&&mr.data&&mr.data.text||""));
+          var mr=await recognize(mp.canvas),mt=normalize(String(mr&&mr.data&&mr.data.text||""));
           amountPasses++;diagnostics.push({label:mp.label,text:mt});
           // Numeric-only OCR without line labels is diagnostic evidence, never
           // an independent confirmation of merchandise prices or paid total.
@@ -4502,9 +4564,9 @@ async function runOCR(bundle){
       }
       if(amountText){merged=mergeOCRTexts(merged,amountText);paymentText=mergeOCRTexts(paymentText,amountText)}
     }
-    ocrPassLabel="";
+    passLabel="";
     return{text:merged,whole:normalize(full),sections:{top:normalize(sectionMap.top),middle:normalize(sectionMap.middle),bottom:normalize(sectionMap.bottom)},shopText:normalize(shopText),itemText:normalize(itemText),paymentText:normalize(paymentText),diagnostics:diagnostics,meta:{passes:1+parts.length+shopPasses+itemPasses+paymentPasses+amountPasses,skew:Number(bundle.skew||0),ratio:Number(bundle.ratio||0),fastPath:!!fastProduct.ready,fastPathRows:Number(fastProduct.rows&&fastProduct.rows.length||0),productAnchor:anchorMeta?{value:anchorMeta.value,discount:anchorMeta.discount,text:anchorMeta.text}:null,focusConsensus:focusConsensus,dictionaryInference:dictionaryInference,multiProductFocus:multiProductFocus}};
-  }finally{ocrPassLabel="";try{await worker.terminate()}catch(_e){}}
+  }finally{try{await worker.terminate()}catch(_e){}}
 }
 async function handleFile(file){
   if(busy||!file)return;

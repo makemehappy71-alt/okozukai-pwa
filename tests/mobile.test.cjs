@@ -21,6 +21,11 @@ const mobileCases = [
   { width: 412, amount: 1280, adjustment: 'markdown', body: 'テスト"緑茶\n値下(元 ¥2,500) ¥1,280\n小計 1点 ¥1,280\n合計 ¥1,280\n楽天ペイ ¥1,280' },
   { width: 412, amount: 1320, adjustment: 'discount', body: 'テスト"緑茶 ¥2,500\n値引 ¥1,280\n歯ブラシ ¥100\n小計 2点 ¥1,320\n合計 ¥1,320\n楽天ペイ ¥1,320' },
   { width: 412, amount: 1200, adjustment: 'multi-item', body: 'テスト"緑茶 ¥1,000\n商品値引 ¥100\n歯ブラシ ¥500\n商品値引 ¥200\n値引合計 ¥300\n小計 2点 ¥1,200\n合計 ¥1,200\n楽天ペイ ¥1,200' },
+  { width: 412, amount: 440, adjustment: 'accounting-lines', body: '緑茶 ¥300\n商品値引 -¥100\n歯ブラシ ¥200\n割引小計 -¥100\n小計 2点 ¥400\n消費税 ¥40\n合計 ¥440\n楽天ペイ ¥440\n合計 600P\nポイント値引 100P\nバーコード決済 ポイント利用 ¥100' },
+  { width: 412, amount: 450, adjustment: 'combined-payment-review', body: '緑茶 ¥300\n歯ブラシ ¥200\nポイント利用\n50P\n楽天ペイ ¥450' },
+  { width: 412, amount: 450, adjustment: 'point-card-form', body: '緑茶 ¥300\n歯ブラシ ¥200\n小計 税込 2点 ¥500\n合計 ¥500\nポイント利用\n50P\nクレジット\n¥450' },
+  { width: 412, amount: 450, adjustment: 'ocr-stall-retry', body: '緑茶 ¥300\n歯ブラシ ¥200\n小計 税込 2点 ¥500\n合計 ¥500\nポイント利用 50P\nクレジット ¥450' },
+  { width: 412, amount: 0, adjustment: 'cancel-pending-ocr', body: '緑茶 ¥300\n合計 ¥300\nクレジット ¥300' },
   { width: 412, amount: 1200, adjustment: 'multi-unassigned', body: 'テスト"緑茶 ¥1,000\n歯ブラシ ¥500\n会員値引 ¥100\nクーポン割引 ¥200\n小計 2点 ¥1,200\n合計 ¥1,200\n楽天ペイ ¥1,200' },
   { width: 412, amount: 1700, adjustment: 'repeat-code', body: 'テスト"緑茶\n2200083271771 1 ¥1,000\n商品値引 ¥100\nテスト"緑茶\n2200083271702 1 ¥1,000\n商品値引 ¥200\n小計 2点 ¥1,700\n合計 ¥1,700\n楽天ペイ ¥1,700' },
   { width: 412, amount: 1900, adjustment: 'repeat-unassigned', body: 'テスト"緑茶 ¥1,000\n商品値引 ¥100\nテスト"緑茶 ¥1,000\n小計 2点 ¥1,900\n合計 ¥1,900\n楽天ペイ ¥1,900' },
@@ -476,7 +481,11 @@ for (const { width, amount, body, mixedTax = false, codePrice = false, adjustmen
         window.testOCRCalls = 0; window.testOCRTerminated = 0;
         window.Tesseract = { async createWorker() { return {
           async setParameters() {},
-          async recognize() { window.testOCRCalls++; return { data: { blocks: [], text } }; },
+          async recognize() {
+            window.testOCRCalls++;
+            if (window.testOCRWait) await window.testOCRWait;
+            return { data: { blocks: [], text: window.testOCRText ?? text } };
+          },
           async terminate() { window.testOCRTerminated++; }
         }; } };
       }, { text: `ヤオコー東大和店\n2026年10月10日\n${body}` });
@@ -513,8 +522,147 @@ for (const { width, amount, body, mixedTax = false, codePrice = false, adjustmen
       await page.locator('#receiptGalleryInput').setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64') });
       await page.locator('#receiptCropReadBtn').waitFor();
       assert(await page.locator('#receiptCropPreview').isVisible());
+      if (adjustment === 'cancel-pending-ocr') {
+        await page.evaluate(() => { window.testOCRWait = new Promise(resolve => { window.releaseTestOCR = resolve; }); });
+        await page.locator('#receiptCropReadBtn').click();
+        await page.waitForFunction(() => window.testOCRCalls > 0);
+        await page.locator('#modalClose').click();
+        await page.locator('#homeExpense').click();
+        await page.locator('#txAmount').fill('777');
+        await page.evaluate(() => { window.releaseTestOCR(); });
+        await page.waitForFunction(() => window.testOCRTerminated === 1);
+        await page.waitForFunction(() => !document.querySelector('#receiptGalleryBtn').disabled);
+        assert.equal(await page.locator('#receiptApplyBtn').count(), 0);
+        assert.equal(await page.locator('#txAmount').inputValue(), '777');
+        assert.equal(await page.evaluate(async () => JSON.stringify(await idbReadCurrent())), snapshot.indexedDB);
+        assert.equal(await page.evaluate(() => localStorage.getItem('okozukaiReceiptProductDictionaryV1')), snapshot.dictionary);
+        assert.deepEqual(errors, []);
+        return;
+      }
       await page.locator('#receiptCropReadBtn').click();
       await page.locator('#receiptApplyBtn').waitFor();
+      if (adjustment === 'ocr-stall-retry') {
+        assert.equal(await page.locator('#receiptAmount').inputValue(), '500');
+        await page.locator('#receiptAmount').fill('505');
+        await page.locator('#receiptAccountAmount').fill('450');
+        await page.locator('#receiptPayment').selectOption('credit');
+        await page.locator('#txAmount').fill('777');
+        // The separate browser run measures the real 30 seconds. Keep the
+        // regression suite fast while exercising the same timeout and retry.
+        await page.evaluate(() => {
+          const setTimer = window.setTimeout;
+          window.setTimeout = (fn, ms, ...args) => setTimer(fn, ms === 30000 ? 500 : ms, ...args);
+          window.testOCRWait = new Promise(resolve => { window.releaseStalledOCR = resolve; });
+        });
+        await page.locator('#receiptRereadBtn').click();
+        await page.getByText('時間内に読み取れませんでした。', { exact: false }).waitFor();
+        assert.equal(await page.locator('#receiptAmount').inputValue(), '505');
+        assert.equal(await page.locator('#receiptAccountAmount').inputValue(), '450');
+        assert.equal(await page.locator('#receiptPayment').inputValue(), 'credit');
+        await page.locator('#receiptAmount').fill('506');
+        await page.evaluate(() => { window.testOCRWait = null; });
+        await page.locator('#receiptRereadBtn').click();
+        await page.waitForFunction(() => document.querySelector('#receiptOCRStatus').textContent.includes('分割OCRが完了'));
+        await page.evaluate(async () => { window.releaseStalledOCR(); await new Promise(resolve => setTimeout(resolve, 0)); });
+        assert.equal(await page.locator('#receiptAmount').inputValue(), '506');
+        assert.equal(await page.locator('#receiptAccountAmount').inputValue(), '450');
+        assert.equal(await page.locator('#receiptPayment').inputValue(), 'credit');
+        assert.equal(await page.locator('#receiptApplyBtn').isEnabled(), true);
+        assert.equal(await page.locator('#txAmount').inputValue(), '777');
+        assert.equal(await page.evaluate(async () => JSON.stringify(await idbReadCurrent())), snapshot.indexedDB);
+        assert.equal(await page.evaluate(() => localStorage.getItem('okozukai_v321_mirror')), snapshot.mirror);
+        assert.equal(await page.evaluate(() => localStorage.getItem('okozukaiReceiptProductDictionaryV1')), snapshot.dictionary);
+        assert.deepEqual(errors, []);
+        return;
+      }
+      if (adjustment === 'combined-payment-review') {
+        assert.equal(await page.locator('#receiptAmount').inputValue(), '');
+        assert.equal(await page.locator('#receiptPayment').inputValue(), '');
+        assert.equal(await page.locator('.receipt-amount-warning').isVisible(), true);
+        assert.equal(await page.locator('#receiptSplitEnabled').count(), 0);
+        async function blockedApply(message) {
+          const dismissed = page.waitForEvent('dialog').then(async dialog => {
+            const text = dialog.message();
+            await dialog.dismiss();
+            return text;
+          });
+          await page.locator('#receiptApplyBtn').click();
+          assert.match(await dismissed, message);
+          assert.equal(await page.locator('#txAmount').inputValue(), '');
+        }
+        await blockedApply(/合計金額を確認/);
+        await page.locator('#receiptAmount').fill('500');
+        await page.locator('#receiptAccountAmount').fill(expectedAmount);
+        await blockedApply(/口座を選んで/);
+        await page.locator('#receiptPayment').selectOption('rakutenpay');
+        for (const checkbox of await page.locator('.receipt-product-review-confirm').all()) await checkbox.check();
+        await page.locator('#receiptApplyBtn').click();
+        assert.equal(await page.locator('#txAmount').inputValue(), expectedAmount);
+        assert.equal(await page.locator('#receiptSplitPlan').count(), 0);
+        assert.deepEqual(await page.evaluate(async () => ({
+          transactions: JSON.stringify(state.transactions),
+          mirror: localStorage.getItem('okozukai_v321_mirror'),
+          indexedDB: JSON.stringify(await idbReadCurrent())
+        })), { transactions: snapshot.transactions, mirror: snapshot.mirror, indexedDB: snapshot.indexedDB });
+        assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('okozukaiReceiptProductDictionaryV1')).some(row => row.name === '既存の学習商品' && row.confirmedCount === 4)), true);
+        assert.deepEqual(errors, []);
+        return;
+      }
+      if (adjustment === 'point-card-form') {
+        const amountField = page.locator('#receiptAmount');
+        const accountAmount = page.locator('#receiptAccountAmount');
+        const apply = page.locator('#receiptApplyBtn');
+        const txAmount = page.locator('#txAmount');
+        assert.equal(await amountField.inputValue(), '500');
+        assert.equal(await page.locator('#receiptPayment').inputValue(), '');
+        await page.locator('#receiptPayment').selectOption('credit');
+        const declined = page.waitForEvent('dialog').then(async dialog => {
+          assert.match(dialog.message(), /この口座.*金額/);
+          await dialog.dismiss();
+        });
+        await apply.click();
+        await declined;
+        assert.equal(await txAmount.inputValue(), '');
+        await amountField.fill('505');
+        await accountAmount.fill(expectedAmount);
+
+        const picker = page.waitForEvent('filechooser');
+        await page.locator('#receiptRetakeBtn').click();
+        await picker;
+        await page.locator('#receiptCameraInput').dispatchEvent('cancel');
+        assert.equal(await amountField.inputValue(), '505');
+        assert.equal(await accountAmount.inputValue(), expectedAmount);
+
+        await page.evaluate(() => { window.testOCRText = 'ヤオコー東大和店\n2026年10月10日\n緑茶 ¥720\n小計 1点 ¥720\n合計 ¥720\nクレジット ¥720'; });
+        const previousRuns = await page.evaluate(() => window.testOCRTerminated);
+        await page.locator('#receiptRereadBtn').click();
+        await page.waitForFunction(n => window.testOCRTerminated > n && document.querySelector('#receiptApplyBtn')?.disabled === false, previousRuns);
+        assert.equal(await amountField.inputValue(), '505');
+        assert.equal(await accountAmount.inputValue(), expectedAmount);
+        assert.equal(await page.locator('#receiptPayment').inputValue(), 'credit');
+
+        // An existing form amount survives a cancelled overwrite.
+        await txAmount.fill('777');
+        for (const checkbox of await page.locator('.receipt-product-review-confirm').all()) await checkbox.check();
+        const cancel = page.waitForEvent('dialog').then(async dialog => {
+          assert.match(dialog.message(), /777/);
+          await dialog.dismiss();
+        });
+        await apply.click();
+        await cancel;
+        assert.equal(await txAmount.inputValue(), '777');
+        assert.equal(await accountAmount.inputValue(), expectedAmount);
+        const accept = page.waitForEvent('dialog').then(dialog => dialog.accept());
+        await apply.click();
+        await accept;
+        assert.equal(await txAmount.inputValue(), expectedAmount);
+        assert.equal(await page.locator('#txFrom').inputValue(), 'credit');
+        assert.equal(await page.locator('#receiptSplitPlan').count(), 0);
+        assert.equal(await page.evaluate(async () => JSON.stringify(await idbReadCurrent())), snapshot.indexedDB);
+        assert.equal(await page.evaluate(() => localStorage.getItem('okozukai_v321_mirror')), snapshot.mirror);
+        assert.deepEqual(errors, []);
+        return;
+      }
       assert.equal(await page.locator('#receiptAmount').inputValue(), expectedAmount);
       assert.equal(await page.locator('#receiptShop').inputValue(), 'ヤオコー東大和店');
       assert.equal(await page.locator('#receiptDate').inputValue(), '2026-10-10');
@@ -570,6 +718,9 @@ for (const { width, amount, body, mixedTax = false, codePrice = false, adjustmen
           assert.equal(await page.locator('#receiptSplitEnabled').count(), 0);
           assert.equal(rows.some(row => row.autoConfirmed), false);
         }
+      } else if (adjustment === 'accounting-lines') {
+        const rows = await page.locator('#receiptOCRPanel').evaluate(el => JSON.parse(el.dataset.itemRows));
+        assert.deepEqual(rows.map(row => [row.name, row.total]), [['緑茶', 300], ['歯ブラシ', 200]]);
       } else if (adjustment === 'multi-item' || adjustment === 'multi-unassigned') {
         const rows = await page.locator('#receiptOCRPanel').evaluate(el => JSON.parse(el.dataset.itemRows));
         assert.deepEqual(rows.map(row => row.total), [1000, 500]);
@@ -656,6 +807,11 @@ for (const { width, amount, body, mixedTax = false, codePrice = false, adjustmen
         assert.equal(plan.rows.reduce((sum, row) => sum + row.originalNet, 0), 2600);
         assert.equal(plan.rows.reduce((sum, row) => sum + row.discount, 0), 1280);
         assert.equal(plan.rows.reduce((sum, row) => sum + row.gross, 0), 1320);
+      }
+      if (adjustment === 'accounting-lines') {
+        const plan = JSON.parse(await page.locator('#receiptSplitPlan').inputValue());
+        assert.equal(plan.total, 440);
+        assert.deepEqual(plan.rows.map(row => [row.name, row.discount, row.gross]), [['テスト緑茶', 100, 220], ['歯ブラシ', 0, 220]]);
       }
       if (adjustment === 'multi-item') {
         const plan = JSON.parse(await page.locator('#receiptSplitPlan').inputValue());

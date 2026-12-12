@@ -2171,11 +2171,21 @@ function receiptTaxBuckets(text,details){
 function receiptCombinedPayment(lines,sources){
   var methodLabel=/^(楽天\s*(?:ペイ|ペー|ベイ|pay)|paypay|d払い|au\s*pay|バー\s*コード\s*決済|QR\s*(?:コード|決済)|クレジット(?:カード)?|カード決済|visa|mastercard|JCB|交通系\s*IC|suica|pasmo|現金|cash)(?=\s|[:：¥0-9支お]|$)/i;
   var methodAmount=/^\s*(?:お?支払(?:い)?(?:額|金額)?)?\s*[:：]?\s*¥?\s*[0-9][0-9,]*\s*(?:円)?\s*$/;
-  function positivePointUse(line){
-    var match=line.match(/^(?:[a-z]+|楽天)?\s*(?:ポイント\s*(?:利用|使用|充当|支払(?:い)?)|利用\s*(?:ポイント|P))\s*[:：]?\s*¥?\s*([0-9][0-9,]*)/i);
-    return match&&Number(match[1].replace(/,/g,""))>0;
+  var pointLabel=/^(?:[a-z]+|楽天)?\s*(?:ポイント\s*(?:利用|使用|充当|支払(?:い)?)|利用\s*(?:ポイント|P))/i;
+  var pointAmount=/^\s*[:：]?\s*(¥)?\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})\s*(円|[PＰ]|ポイント)?\s*$/i;
+  function positivePointUse(line,following){
+    var label=line.match(pointLabel);
+    if(!label)return false;
+    var rest=line.slice(label[0].length);
+    var folded=/^\s*[:：]?\s*$/.test(rest);
+    var amount=(folded?following||"":rest).match(pointAmount);
+    // Across a line break require a printed unit or currency cue.
+    return !!(amount&&(!folded||amount[1]||amount[3])&&Number(amount[2].replace(/,/g,""))>0);
   }
-  var pointUse=lines.some(positivePointUse)||sources.some(function(source){return receiptAccountingLines(source).some(positivePointUse)});
+  var sourceLines=sources.filter(Boolean).map(receiptAccountingLines);
+  var pointUse=lines.some(function(line){return positivePointUse(line)})||sourceLines.some(function(rows){
+    return rows.some(function(line,index){return positivePointUse(line,rows[index+1])});
+  });
   var methods=new Set(),qrMethods=new Set();
   function addMethod(label){
     if(/バー\s*コード|^QR/i.test(label)){qrMethods.add("generic");return}
@@ -2184,17 +2194,21 @@ function receiptCombinedPayment(lines,sources){
     }
     methods.add(paymentFromText(label)||label.toLowerCase());
   }
-  lines.forEach(function(line,index){
+  function collectMethod(line,following,allowFolded){
     if(receiptPointLine(line)||receiptDiscountSummaryLine(line))return;
     var method=line.match(methodLabel);
     if(!method)return;
     var rest=line.slice(method[0].length);
-    var following=lines[index+1]||"";
     if(methodAmount.test(rest)&&labeledMoney(rest)>0){
       addMethod(method[0]);
-    }else if(!rest.trim()&&/^お?支払/.test(following)&&methodAmount.test(following)&&labeledMoney(following)>0){
+    }else if(allowFolded&&/^\s*[:：]?\s*$/.test(rest)&&
+      /^(?:お?支払|¥)|円\s*$/.test(following)&&methodAmount.test(following)&&labeledMoney(following)>0){
       addMethod(method[0]);
     }
+  }
+  lines.forEach(function(line){collectMethod(line,"",false)});
+  sourceLines.forEach(function(rows){
+    rows.forEach(function(line,index){collectMethod(line,rows[index+1]||"",true)});
   });
   // Generic QR labels can repeat a named service. An actual points redemption
   // can make even a single remaining payment a partial amount.
@@ -2209,12 +2223,11 @@ function receiptCombinedPayment(lines,sources){
   var taxPattern=new RegExp("^消費税(?:額|等)?"+money);
   var totals=new Set();
   function value(match){return Number(match[match.length-1].replace(/,/g,""))}
-  sources.forEach(function(source){
+  sourceLines.forEach(function(rows){
     var inclusive=new Set(),exclusive=new Set(),taxes=new Set();
-    var sourceLines=receiptAccountingLines(source);
     var laterDiscount=false;
     // A subtotal preceding a deduction is not proof of the final amount.
-    sourceLines.reverse().forEach(function(line){
+    rows.slice().reverse().forEach(function(line){
       var total=line.match(totalPattern);
       if(total&&value(total)>0)totals.add(value(total));
       var sub=line.match(subtotalPattern),tax=line.match(taxPattern);
@@ -3711,7 +3724,7 @@ function receiptDiagnosticSummary(p){
   var rows=Array.isArray(p.itemRows)?p.itemRows:[],cat=p.categoryCandidate||{},meta=p.ocrMeta||{};
   var balance=receiptBalanceComparison(p);
   var lines=[
-    "お小遣い家計簿 "+(typeof VERSION==="string"?VERSION:"v3.71.20")+" レシート診断（OCR r3.71.20）",
+    "お小遣い家計簿 "+(typeof VERSION==="string"?VERSION:"v3.71.21")+" レシート診断（OCR r3.71.21）",
     "日付: "+String(p.date||"未判定（手動確認）")+" / 根拠: "+String(p.dateSource||"missing"),
     "店名: "+String(p.shop||"未判定"),
     "合計: "+String(Number(p.amount||0))+"円",
@@ -5737,7 +5750,7 @@ function receiptTests(){
     ["receipt v3.71.8 misprinted date from product OCR",fkActualNoSubtotal.date==="2026-10-10"&&fkActualNoSubtotal.dateSource==="product_pass"],
     ["receipt v3.71.8 missing date never defaults today",fkDateMissing.date===""&&fkDateMissing.dateSource==="missing"],
     ["receipt v3.71.8 different product never guessed as potato",!fkWrongProduct.items.some(function(x){return /フレーバーポテト/.test(x)})],
-    ["receipt v3.71.8 diagnostic includes build and safe stage hints",receiptDiagnosticSummary(fkActualNoSubtotal).includes((typeof VERSION==="string"?VERSION:"v3.71.20")+" レシート診断")&&/抽出経路/.test(receiptDiagnosticSummary(fkActualNoSubtotal))&&!/(?:カード番号|取引ID|会員ID)\s*[:：]/.test(receiptDiagnosticSummary(fkActualNoSubtotal))],
+    ["receipt v3.71.8 diagnostic includes build and safe stage hints",receiptDiagnosticSummary(fkActualNoSubtotal).includes((typeof VERSION==="string"?VERSION:"v3.71.21")+" レシート診断")&&/抽出経路/.test(receiptDiagnosticSummary(fkActualNoSubtotal))&&!/(?:カード番号|取引ID|会員ID)\s*[:：]/.test(receiptDiagnosticSummary(fkActualNoSubtotal))],
     ["receipt malformed subtotal glyphs excluded from product text v3.71.3",receiptBrokenTotalLabel("計 て ¥290")&&receiptBrokenTotalLabel("計 て")&&isGarbageProductName("計 て")&&!itemRowsFromText("計 て ¥290",1).length],
     ["receipt First Kitchen corrupted total stays review only v3.71.3",pFkAccountingNoise.amount===290&&pFkAccountingNoise.itemRows.length===1&&/フレーバーポテトL/.test(pFkAccountingNoise.itemRows[0].name)&&pFkAccountingNoise.itemRows[0].lowConfidence===true&&!pFkAccountingNoise.itemRows[0].autoConfirmed&&!pFkAccountingNoise.itemSetComplete],
     ["receipt First Kitchen different 290yen product not guessed v3.71.3",!fkOtherProduct.items.some(function(x){return /フレーバーポテト/.test(x)})],

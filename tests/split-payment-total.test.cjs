@@ -109,3 +109,39 @@ test('use a total read on a labeled amount crop while ignoring numeric-only OCR'
   ];
   assert.equal(receiptFeature.parseReceiptText({ text, whole: text, diagnostics }, '2026-12-12').amount, 500);
 });
+
+for (const [name, checkout, expected] of [
+  ['folded points and printed total', '合計 ¥500\nポイント利用\n50P\nクレジット ¥450', 500],
+  ['folded points without a printed total', 'ポイント利用\n50P\n楽天ペイ ¥450', 0],
+  ['folded card amount and printed total', '合計 ¥500\nポイント利用 50P\nクレジット\n¥450', 500],
+  ['both labels folded without a printed total', 'ポイント利用\n50P\n楽天ペイ\n¥450', 0],
+  ['wrapped yen-denominated point use', '合計 ¥500\nポイント充当:\n¥50\nクレジット ¥450', 500],
+  ['wrapped points with a blank OCR row', '合計 ¥500\nポイント利用\n \t\n50P\nクレジット ¥450', 500]
+]) {
+  test(name, () => {
+    const result = parse(checkout);
+    assert.equal(result.amount, expected);
+    assert.equal(result.combinedPayment, true);
+    assert.equal(result.amountReviewRequired, expected === 0);
+    assert.equal(result.paymentCandidate, '');
+    assert.equal(result.splitRows.length, 0);
+  });
+}
+
+for (const context of ['ポイント利用\n0P', '獲得ポイント\n50P', 'ポイント利用\n商品コード 50P', 'ポイント利用\n商品名\n50P', 'ポイント利用\n50個']) {
+  test('a wrapped unrelated or zero amount is not points redemption: ' + context.replaceAll('\n', ' / '), () => {
+    const result = parse('合計 ¥500\n' + context + '\nクレジット ¥500');
+    assert.equal(result.amount, 500);
+    assert.equal(result.combinedPayment, false);
+    assert.equal(result.paymentCandidate, 'credit');
+  });
+}
+
+test('a point label and point value from separate recognition sources cannot be joined', () => {
+  const text = header + '\n合計 ¥500\nクレジット ¥500\nポイント利用';
+  const result = receiptFeature.parseReceiptText({
+    text, whole: text, paymentText: '50P', sections: { bottom: '50P' }
+  }, '2026-12-12');
+  assert.equal(result.amount, 500);
+  assert.equal(result.combinedPayment, false);
+});

@@ -1,10 +1,10 @@
-const CACHE = "okozukai-v3.71.20-prod-1";
+const CACHE = "okozukai-v3.71.21-prod-1";
 const ASSETS = [
   "./",
   "./index.html",
-  "./styles.css?v=3287120",
-  "./app.js?v=3287120",
-  "./receipt.js?v=3287120",
+  "./styles.css?v=3287121",
+  "./app.js?v=3287121",
+  "./receipt.js?v=3287121",
   "./manifest.webmanifest",
   "./icon.svg",
   "./icon-192.png",
